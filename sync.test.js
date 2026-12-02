@@ -136,6 +136,25 @@ test('两台设备迁移插件和模板，恢复时保留原目录，单项修�
   assert.deepEqual(verify.downloads.map(row => row.data), [pluginData, Buffer.from(config.data)])
 })
 
+test('下载备份正文超时后重试，最终失败时指出具体项目', async () => {
+  const f = fixture()
+  await f.run([a('plugin bytes')])
+  let attempts = 0
+  const fetchImpl = (url, init) => {
+    if (init.headers.Accept === 'application/vnd.github.raw+json' && ++attempts !== 2) {
+      return new Response(new ReadableStream({ start(stream) {
+        stream.error(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+      } }))
+    }
+    return f.options.fetchImpl(url, init)
+  }
+  const restored = await f.run([a(null)], { mode: 'restore', fetchImpl })
+  assert.equal(restored.downloads[0].data.toString(), 'plugin bytes')
+  assert.equal(attempts, 2)
+  await assert.rejects(f.run([a(null)], { mode: 'restore', fetchImpl }), /My private title.*下载备份内容超时.*已重试一次/)
+  assert.equal(attempts, 4)
+})
+
 test('认证标签拦截篡改的数据', async () => {
   const f = fixture()
   await f.run([a('private bytes')])

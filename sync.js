@@ -48,17 +48,17 @@ class Repository {
     this.fetch = fetchImpl
     this.token = token
   }
-  async request(path, method = 'GET', body) {
+  async request(path, method = 'GET', body, { raw = false, signal = AbortSignal.timeout(60_000) } = {}) {
     const res = await this.fetch(this.base + path, {
-      method, redirect: 'error', signal: AbortSignal.timeout(60000),
-      headers: { Authorization: `Bearer ${this.token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' },
+      method, redirect: 'error', signal,
+      headers: { Authorization: `Bearer ${this.token}`, Accept: raw ? 'application/vnd.github.raw+json' : 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
     })
     if (!res.ok) {
       const message = ({ 401: 'Token 无效', 403: '权限不足或触发 GitHub 限流', 404: '仓库、分支或对象不存在，或 Token 无权访问', 409: '仓库为空或远端有并发更新', 422: '远端分支已有更新，或分支保护阻止了提交' })[res.status] || '请求失败'
       throw new Error(`GitHub ${res.status}：${message}`)
     }
-    return res.json()
+    return raw ? res : res.json()
   }
   async head(branch) {
     const ref = await this.request('/git/ref/heads/' + branch.split('/').map(encodeURIComponent).join('/'))
@@ -86,6 +86,31 @@ class Repository {
     const bytes = Buffer.from(blob.content, 'base64')
     if (bytes.length !== blob.size || bytes.length > maxBytes + 1024) throw new Error('远端对象不完整')
     return bytes
+  }
+  async download(sha) {
+    if (!hex(sha, 40)) throw new Error('Git 对象标识无效')
+    const limit = maxBytes + 1024
+    for (let attempt = 1; ; attempt++) {
+      const signal = AbortSignal.timeout(120_000)
+      try {
+        const response = await this.request(`/git/blobs/${sha}`, 'GET', undefined, { raw: true, signal })
+        const chunks = []
+        let size = 0
+        for await (const chunk of response.body) {
+          size += chunk.byteLength
+          if (size > limit) throw new Error('远端对象过大')
+          chunks.push(chunk)
+        }
+        return Buffer.concat(chunks, size)
+      } catch (error) {
+        const timeout = signal.aborted || error.name === 'TimeoutError' || /TIMEOUT$/.test(error.cause?.code ?? '')
+        const interrupted = ['ECONNRESET', 'UND_ERR_SOCKET'].includes(error.cause?.code)
+        if (attempt === 1 && (timeout || interrupted)) continue
+        if (timeout) throw new Error('从 GitHub 下载备份内容超时（已重试一次），请检查网络后重新预览恢复', { cause: error })
+        if (interrupted) throw new Error('从 GitHub 下载备份时连接中断（已重试一次），请检查网络后重新预览恢复', { cause: error })
+        throw error
+      }
+    }
   }
   async put(bytes) {
     const { sha } = await this.request('/git/blobs', 'POST', { encoding: 'base64', content: bytes.toString('base64') })
@@ -181,7 +206,10 @@ export async function runSync(options) {
       const entry = (path, sha) => entries.push({ path: folder ? `${folder}/${path}` : path, mode: '100644', type: 'blob', sha })
       for (const p of plan) {
         if (p.action === 'download' || p.action === 'copy') {
-          const data = open(vault.key, await repo.blob(p.remote.sha), `object:${p.remote.oid}`)
+          let encrypted
+          try { encrypted = await repo.download(p.remote.sha) }
+          catch (error) { throw new Error(`「${cleanLabel(p.remote)}」：${error.message}`, { cause: error }) }
+          const data = open(vault.key, encrypted, `object:${p.remote.oid}`)
           if (sha256(data) !== p.remote.hash) throw new Error('项目校验失败')
           result.downloads.push({ id: p.id, label: cleanLabel(p.remote), data, copy: p.action === 'copy' })
           result.baseline[p.id] = p.remote.hash

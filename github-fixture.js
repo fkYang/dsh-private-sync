@@ -32,6 +32,10 @@ export function fixture() {
       if (path === '/git/ref/heads/main') return ok({ ref: 'refs/heads/main', object: { sha: head } })
       const item = db.get(path.split('/').pop())
       assert.ok(item, path)
+      if (opts.headers.Accept === 'application/vnd.github.raw+json') {
+        assert.equal(item.encoding, 'base64')
+        return new Response(Buffer.from(item.content, 'base64'))
+      }
       return ok(item)
     }
     writes.push(path)
