@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-private-sync
+      name: dsh-private-sync
+      config: {}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH private sync",
+    "description": "Choose plugins, configuration and private files by category. Sync encrypted backups to GitHub manually or at a set interval, and preview what to restore on each device."
+  }
+}
