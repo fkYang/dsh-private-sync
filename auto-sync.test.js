@@ -23,14 +23,14 @@ function controlledClock(t) {
   } }
 }
 
-function mount(profile, settings) {
+function mount(profile, settings, pluginManager = {}, entries = () => []) {
   let route
   const cleanup = []
   const credentials = { readRecord: async () => ({ payload: { token: 'fake', passphrase: 'test-only secret' } }), listRecords: async () => [] }
   const entry = { options: { name: 'dsh-private-sync', config: { settings } } }
   apply({ profileContext: { dir: profile }, effect(fn) { cleanup.push(fn()) }, fiber: { entry }, credentials,
-    get(key) { return this[key] }, pluginManager: { listBundles: async () => [], listPlugins: async () => [] }, connection: { fetch: { register(handler) { route = handler } } },
-    configEditor: { entries: () => [], edit: async (entry, change) => { entry.options.config = change(entry.options.config) } },
+    get(key) { return this[key] }, pluginManager: { listBundles: async () => [], listPlugins: async () => [], ...pluginManager }, connection: { fetch: { register(handler) { route = handler } } },
+    configEditor: { entries, edit: async (entry, change) => { entry.options.config = change(entry.options.config) } },
   })
   return { close() { for (const fn of cleanup.splice(0)) fn?.() }, async request(action, params) {
     const response = await route.fetch(new Request('http://localhost/api/dsh-private-sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, ...params }) }))
@@ -137,4 +137,125 @@ test('远程目录保留分类，选择性恢复独立于日常同步选择', as
   assert.equal(restored.status, 200)
   assert.equal(await fs.readFile(target, 'utf8'), 'remote version')
   assert.deepEqual((await app.request('state')).body.settings.selected, [])
+})
+
+test('手动恢复可安装已暂存的插件，并保留正在使用的插件文件', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-restore-plugin-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const profile = path.join(root, 'profile')
+  const source = path.join(root, 'source')
+  await fs.mkdir(source)
+  const name = 'test-plugin'
+  const id = `plugin:${name}`
+  await fs.writeFile(path.join(source, 'package.json'), JSON.stringify({ name, version: '1.0.0' }))
+  const repo = fixture()
+  await repo.run([{ id, data: await packPath(source, { packageFiles: true }) }])
+  t.mock.method(globalThis, 'fetch', repo.options.fetchImpl)
+  const settings = { repo: 'sandbox/demo', folder: 'backups/private', branch: 'main' }
+  const selected = [id]
+  let installedSource
+  let attempts = 0
+  const app = mount(profile, settings, {
+    listBundles: async () => installedSource ? [{ name, installed: true, availability: 'profile' }] : [],
+    async installBundle(directory, { expected }) {
+      attempts++
+      assert.deepEqual(expected, { name, version: '1.0.0' })
+      assert.equal(JSON.parse(await fs.readFile(path.join(directory, 'package.json'))).version, '1.0.0')
+      if (attempts === 1) return { application: 'failed', pendingBuilds: ['example-dependency'] }
+      const link = path.join(profile, 'node_modules', name)
+      await fs.mkdir(path.dirname(link), { recursive: true })
+      await fs.symlink(directory, link, 'junction')
+      installedSource = directory
+      return { application: 'applied' }
+    },
+  })
+  t.after(() => app.close())
+  const preview = async () => {
+    const response = await app.request('pullPreview', { selected })
+    assert.equal(response.status, 200)
+    return response.body
+  }
+  let plan = await preview()
+  assert.equal(plan.items[0].installable, true)
+  assert.equal((await app.request('pull', { selected, revision: plan.revision })).status, 200)
+  assert.equal(attempts, 0)
+
+  plan = await preview()
+  assert.equal(plan.items[0].status, 'same')
+  assert.equal(plan.items[0].installable, true)
+  const failed = await app.request('pull', { selected, revision: plan.revision, installPlugins: true })
+  assert.equal(failed.status, 200)
+  assert.match(failed.body.message, /依赖脚本需要在 DSH 中单独批准/)
+  plan = await preview()
+  const installed = await app.request('pull', { selected, revision: plan.revision, installPlugins: true })
+  assert.equal(installed.status, 200)
+  assert.match(installed.body.message, /已安装并启用/)
+
+  await fs.writeFile(path.join(source, 'package.json'), JSON.stringify({ name, version: '2.0.0' }))
+  await repo.run([{ id, data: await packPath(source, { packageFiles: true }) }], { resolutions: { [id]: 'local' } })
+  plan = await preview()
+  assert.equal(plan.items[0].installable, undefined)
+  assert.equal((await app.request('pull', { selected, revision: plan.revision, installPlugins: true })).status, 200)
+  assert.equal(attempts, 2)
+  assert.equal(JSON.parse(await fs.readFile(path.join(installedSource, 'package.json'))).version, '1.0.0')
+})
+
+test('一次确认安装缺失插件，并仅恢复已启用插件的所选配置', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-restore-bundle-config-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const profile = path.join(root, 'profile')
+  const repo = fixture()
+  const bundles = []
+  const entries = []
+  const installed = []
+  const backup = []
+  for (const ownerPackage of ['theme-bundle', 'restart-bundle']) {
+    const source = path.join(root, ownerPackage)
+    await fs.mkdir(source)
+    await fs.writeFile(path.join(source, 'package.json'), JSON.stringify({ name: ownerPackage, version: '1.0.0' }))
+    const moduleName = `${ownerPackage}/settings`
+    backup.push({ id: `config:${encodeURIComponent(moduleName)}/settings`, kind: 'config', label: ownerPackage, ownerPackage,
+      data: Buffer.from(JSON.stringify({ version: 1, moduleName, row: 'settings', config: { theme: 'restored' } })) })
+    backup.push({ id: `plugin:${ownerPackage}`, data: await packPath(source, { packageFiles: true }) })
+  }
+  await repo.run(backup)
+  t.mock.method(globalThis, 'fetch', repo.options.fetchImpl)
+  const app = mount(profile, { repo: 'sandbox/demo', folder: 'backups/private', branch: 'main' }, {
+    listBundles: async () => bundles,
+    async installBundle(_directory, { expected: { name } }) {
+      installed.push(name)
+      if (name === 'restart-bundle') return { application: 'restart-required' }
+      entries.push({ id: 'include:settings', options: { id: 'settings', name: `${name}/settings`, config: { theme: 'default' } }, fiber: { state: 2 } })
+      bundles.push({ name, installed: true, availability: 'profile', rows: [{ entryId: 'include:settings' }] })
+      return { application: 'applied' }
+    },
+  }, () => entries)
+  t.after(() => app.close())
+  const listing = await app.request('pullPreview')
+  assert.equal(listing.status, 200)
+  const config = listing.body.items.find(item => item.kind === 'config' && item.ownerPackage === 'theme-bundle')
+  assert.equal(config.requiresPlugin, 'plugin:theme-bundle')
+  assert.equal(config.action, 'download')
+  assert.equal((await app.request('pullPreview', { selected: [config.id] })).status, 400)
+  const selected = backup.map(item => item.id)
+  const plan = await app.request('pullPreview', { selected })
+  assert.equal(plan.status, 200)
+  assert.equal(plan.body.items.filter(item => item.requiresPlugin).length, 2)
+  const params = { selected, revision: plan.body.revision }
+  assert.equal((await app.request('pull', params)).status, 400)
+  assert.deepEqual(installed, [])
+  const result = await app.request('pull', { ...params, installPlugins: true })
+  assert.equal(result.status, 200)
+  assert.equal(result.body.incomplete, true)
+  assert.match(result.body.message, /配置「theme-bundle」已恢复/)
+  assert.match(result.body.message, /配置「restart-bundle」未恢复/)
+  assert.deepEqual(installed, ['theme-bundle', 'restart-bundle'])
+  assert.deepEqual(entries[0].options.config, { theme: 'restored' })
+  const storage = path.join(profile, 'dsh-private-sync')
+  const [previous] = await fs.readdir(path.join(storage, 'config-backups'))
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(storage, 'config-backups', previous))), { theme: 'default' })
+  const [baselineFile] = await fs.readdir(path.join(storage, 'baselines'))
+  const baseline = JSON.parse(await fs.readFile(path.join(storage, 'baselines', baselineFile)))
+  assert.ok(baseline[config.id])
+  assert.equal(baseline[backup[2].id], undefined)
 })

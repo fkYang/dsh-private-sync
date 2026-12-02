@@ -126,6 +126,7 @@ window.__ModuleLoader__.load({
       const [plan, setPlan] = useState(null)
       const [restoreItems, setRestoreItems] = useState(null)
       const [restoreIds, setRestoreIds] = useState([])
+      const implicitPlugins = useRef(new Set())
       const [restoreCategory, setRestoreCategory] = useState('plugin')
       const [restorePlan, setRestorePlan] = useState(null)
       const [restoreResult, setRestoreResult] = useState('')
@@ -204,6 +205,7 @@ window.__ModuleLoader__.load({
           await request('save', { settings, ...(token && { token }), ...(passphrase && { passphrase }) }, t, signal)
           if (signal.aborted) return
           setToken(''); setPassphrase(''); setPlan(null)
+          implicitPlugins.current.clear()
           setRestoreItems(null); setRestoreIds([]); setRestorePlan(null); setRestoreResult('')
           await load(signal)
           return settings
@@ -261,13 +263,15 @@ window.__ModuleLoader__.load({
       }
       function confirmRestore() {
         if (!ready || !restorePlan) return
-        runRestore('restoring', async signal => {
-          const { selected, revision } = restorePlan
+        const { selected, revision } = restorePlan
+        const installPlugins = restorePlan.installPlugins === true || restorePlan.items.some(row => row.requiresPlugin)
+        runRestore(installPlugins ? 'restoringAndInstalling' : 'restoring', async signal => {
           setRestorePlan(null); setRestoreItems(null)
-          const result = await request('pull', { selected, revision }, t, signal)
+          const result = await request('pull', { selected, revision, installPlugins }, t, signal)
           if (signal.aborted) return
+          implicitPlugins.current.clear()
           setRestoreIds([])
-          setRestoreResult(result.message || t('restored'))
+          setRestoreResult({ message: result.message, incomplete: result.incomplete })
           await load(signal)
         })
       }
@@ -356,7 +360,9 @@ window.__ModuleLoader__.load({
             const disabled = !canSelect(item)
             return h('label', { key: item.id, title: item.description }, h('input', {
               type: 'checkbox', checked: !disabled && selected.has(item.id), disabled, onChange: () => select(toggle(selection, item.id)),
-            }), h('span', { className: 'stack' }, label, disabled && h('small', null, item.description || t('unavailable'))))
+            }), h('span', { className: 'stack' }, label,
+              item.requiresPlugin && h('small', null, t('configAfterInstall')),
+              disabled && h('small', null, item.description || t('unavailable'))))
           })))
       }
       const unavailable = draft.selected.filter(id => !state.items.some(item => item.id === id))
@@ -402,21 +408,29 @@ window.__ModuleLoader__.load({
           !dirty && h('div', { className: 'bar' }, button('goSyncSettings', () => changePage('syncSettings'))))
         if (restoreActivity) return h('section', { className: 'card' }, heading, target,
           h('p', { role: 'status' }, t(restoreActivity)))
-        if (restoreResult) return h('section', { className: 'card' }, h('h3', null, t('restored')), target,
-          h('p', { role: 'status' }, restoreResult),
+        if (restoreResult) return h('section', { className: 'card' }, h('h3', null, t(restoreResult.incomplete ? 'restoreIncomplete' : 'restored')), target,
+          h('p', { role: 'status' }, restoreResult.message),
           h('div', { className: 'bar' }, button('backCatalog', fetchRestoreItems, false, true)))
         if (restorePlan) {
           const hasWrites = restorePlan.items.some(restorable)
-          const invalid = restorePlan.items.some(row => !['download', 'skip'].includes(row.action))
+          const canInstall = restorePlan.items.some(row => row.installable)
+          const required = restorePlan.items.some(row => row.requiresPlugin)
+          const installPlugins = canInstall && (required || restorePlan.installPlugins === true)
+          const invalid = restorePlan.items.some(row => !['download', 'skip'].includes(row.action)) || (required && !canInstall)
           return h('section', { className: 'card' }, h('h3', null, t('pullPlan')), target,
             hasWrites && h('p', { className: 'hint' }, t('restoreWrites')),
-            !hasWrites && !invalid && h('p', null, t('noChanges')),
+            !hasWrites && !canInstall && !invalid && h('p', null, t('noChanges')),
             restorePlan.items.map(row => h('div', { key: row.id, className: 'planrow' },
               h('strong', null, row.label || row.id),
-              h('div', { className: 'hint' }, [itemState(row), row.instanceId].filter(Boolean).join(' · ')),
-              row.description && h('small', null, row.description))),
+              h('div', { className: 'hint' }, [installPlugins && row.installable ? t(row.action === 'download' ? 'pullAndInstallAction' : 'installAction') : itemState(row), row.instanceId].filter(Boolean).join(' · ')),
+              !(installPlugins && row.installable) && row.description && h('small', null, row.description))),
+            canInstall && !required && !invalid && h('label', { className: 'item' },
+              h('input', { type: 'checkbox', checked: installPlugins,
+                onChange: event => setRestorePlan({ ...restorePlan, installPlugins: event.target.checked }) }),
+              h('span', null, t('installRestoredPlugins'))),
+            required && !invalid && h('p', { className: 'hint' }, t('restoreConfigAfterInstall')),
             h('div', { className: 'bar' }, button('backCatalog', () => { setRestorePlan(null); setError('') }),
-              button('pull', confirmRestore, !hasWrites || invalid, true)))
+              button(installPlugins ? (hasWrites ? 'pullAndInstall' : 'installSelectedPlugins') : 'pull', confirmRestore, !(hasWrites || installPlugins) || invalid, true)))
         }
         if (!restoreItems?.length) return h('section', { className: 'card' }, heading, target,
           h('p', null, t(restoreItems ? 'restoreEmpty' : 'restoreLoadHint')),
@@ -424,13 +438,36 @@ window.__ModuleLoader__.load({
         const { groups: remoteGroups, plugins } = groupItems(restoreItems)
         const shown = remoteGroups.get(restoreCategory) || []
         const chosen = new Set(restoreIds)
+        function selectRestorePlugins(selection) {
+          const next = new Set(selection)
+          const needed = new Set()
+          for (const item of restoreItems) {
+            const dependency = item.requiresPlugin
+            if (!dependency || !next.has(item.id)) continue
+            if (chosen.has(dependency) && !next.has(dependency)) {
+              next.delete(item.id)
+              continue
+            }
+            if (!next.has(dependency)) {
+              next.add(dependency)
+              implicitPlugins.current.add(dependency)
+            }
+            needed.add(dependency)
+          }
+          for (const dependency of implicitPlugins.current) {
+            if (needed.has(dependency)) continue
+            next.delete(dependency)
+            implicitPlugins.current.delete(dependency)
+          }
+          setRestoreIds([...next])
+        }
         return h('section', { className: 'card' },
           h('div', { className: 'section-title' }, heading, button('refreshCatalog', fetchRestoreItems)), target,
           h('p', { className: 'hint' }, t('restoreChoose')),
           h('label', { className: 'field' }, t('chooseGroup'), h('select', { value: restoreCategory, onChange: e => setRestoreCategory(e.target.value) },
             [...remoteGroups].map(([key, rows]) => h('option', { key, value: key }, key === 'plugin' ? t('pluginCount', { count: plugins.size }) : `${t(key)} (${rows.length})`)))),
           !shown.length && h('small', null, t('empty')),
-          h('div', { className: 'entries' }, restoreCategory === 'plugin' ? [...plugins].map(row => pluginRow(row, restoreIds, setRestoreIds, restorable))
+          h('div', { className: 'entries' }, restoreCategory === 'plugin' ? [...plugins].map(row => pluginRow(row, restoreIds, selectRestorePlugins, restorable))
             : shown.map(item => checkbox(item, chosen.has(item.id), () => setRestoreIds(ids => toggle(ids, item.id)), !restorable(item)))),
           h('div', { className: 'section-title restore-actions' },
             h('span', null, t('restoreSelected', { count: restoreIds.length })), button('previewSelected', previewRestore, !restoreIds.length, true)))
